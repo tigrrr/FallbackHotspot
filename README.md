@@ -1,4 +1,4 @@
-# Fallback Hotspot v2
+# Fallback Hotspot
 
 Ein Recovery-Hotspot mit Flask-Portal für Raspberry Pi OS / NetworkManager.
 
