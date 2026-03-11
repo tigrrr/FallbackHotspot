@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fallback Hotspot Portal</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <main class="page">
+    <header class="hero card">
+      <div>
+        <h1>Fallback Hotspot Portal</h1>
+        <p class="muted">WLAN-Wiederherstellung und Hotspot-Konfiguration</p>
+      </div>
+      <div class="header-actions">
+        <a class="button secondary" href="{{ url_for('scan') }}">Neu scannen</a>
+        <a class="button ghost" href="{{ url_for('logout') }}">Logout</a>
+      </div>
+    </header>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <div class="stack gap-sm">
+          {% for category, message in messages %}
+            <div class="alert {{ category }}">{{ message }}</div>
+          {% endfor %}
+        </div>
+      {% endif %}
+    {% endwith %}
+
+    <section class="grid two">
+      <article class="card">
+        <h2>Status</h2>
+        <div class="kv"><span>Hotspot aktiv</span><strong>{{ 'Ja' if status.hotspot_active else 'Nein' }}</strong></div>
+        <div class="kv"><span>Bekannter Uplink</span><strong>{{ 'Ja' if status.uplink else 'Nein' }}</strong></div>
+        <div class="kv"><span>SSID</span><strong>{{ hotspot_config.ssid }}</strong></div>
+        <div class="kv"><span>IP</span><strong>{{ hotspot_config.listen_ip }}</strong></div>
+        <div class="kv"><span>Interface</span><strong>{{ hotspot_config.interface }}</strong></div>
+        <div class="kv"><span>Portal URL</span><strong>http://{{ hotspot_config.listen_ip }}</strong></div>
+      </article>
+
+      <article class="card qr-card">
+        <h2>Hotspot QR-Code</h2>
+        {% if qr_base64 %}
+          <img class="qr" src="data:image/png;base64,{{ qr_base64 }}" alt="Hotspot QR Code">
+          <p class="muted">Mit dem Smartphone scannen und dann im Browser <strong>http://{{ hotspot_config.listen_ip }}</strong> öffnen.</p>
+        {% else %}
+          <p class="muted">QR-Code-Modul nicht verfügbar.</p>
+        {% endif %}
+      </article>
+    </section>
+
+    <section class="grid two">
+      <article class="card">
+        <h2>Hotspot konfigurieren</h2>
+        <form method="post" action="{{ url_for('hotspot') }}" class="stack gap-md">
+          <label>
+            <span>Hotspot-SSID</span>
+            <input type="text" name="ssid" value="{{ hotspot_config.ssid }}" required>
+          </label>
+          <label>
+            <span>Hotspot-Passwort</span>
+            <input type="text" name="hotspot_password" value="{{ hotspot_config.hotspot_password }}" required>
+          </label>
+          <label>
+            <span>Statische IP</span>
+            <input type="text" name="listen_ip" value="{{ hotspot_config.listen_ip }}" required>
+          </label>
+          <label>
+            <span>Portal-Passwort</span>
+            <input type="text" name="portal_password" value="{{ hotspot_config.portal_password }}" required>
+          </label>
+          <button type="submit">Konfiguration speichern</button>
+        </form>
+      </article>
+
+      <article class="card">
+        <h2>Aktive Verbindungen</h2>
+        <div class="stack gap-sm">
+          {% for conn in status.active_connections %}
+            <div class="pill-row">
+              <span class="pill">{{ conn.name }}</span>
+              <span class="pill muted-pill">{{ conn.device }}</span>
+              <span class="pill muted-pill">{{ conn.type }}{% if conn.mode %} / {{ conn.mode }}{% endif %}</span>
+            </div>
+          {% else %}
+            <p class="muted">Keine aktiven Verbindungen.</p>
+          {% endfor %}
+        </div>
+      </article>
+    </section>
+
+    <section class="card">
+      <h2>Verfügbare WLANs</h2>
+      <div class="network-list">
+        {% for network in networks %}
+          <form method="post" action="{{ url_for('connect') }}" class="network-item">
+            <input type="hidden" name="ssid" value="{{ network.ssid }}">
+            <div class="network-meta">
+              <strong>{{ network.ssid }}</strong>
+              <span class="muted">Signal {{ network.signal }} · {{ network.security }}</span>
+            </div>
+            <div class="network-actions">
+              <input type="password" name="password" placeholder="WLAN-Passwort{% if network.security == 'open' %} (leer lassen){% endif %}">
+              <button type="submit">Verbinden</button>
+            </div>
+          </form>
+        {% else %}
+          <p class="muted">Keine Netzwerke gefunden.</p>
+        {% endfor %}
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Log</h2>
+      <pre class="log-box">{% for line in log_lines %}{{ line }}
+{% endfor %}</pre>
+    </section>
+  </main>
+</body>
+</html>
