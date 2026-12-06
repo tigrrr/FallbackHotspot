@@ -2,6 +2,37 @@
 
 Ein Recovery-Hotspot mit Flask-Portal für Raspberry Pi OS / NetworkManager.
 
+## Changes in this fork
+
+Fork of [rtulke/FallbackHotspot](https://github.com/rtulke/FallbackHotspot). In the
+original, the service never recognised an existing Wi-Fi or Ethernet connection, so
+installing it switched wlan0 into hotspot mode within minutes and kept it there. This
+fork fixes that and makes the fallback behave like a fallback:
+
+| Problem in the original | Fix |
+|---|---|
+| `nmcli -t` prints `802-11-wireless` / `802-3-ethernet`, but the script compared against `wifi` / `ethernet`, so no uplink was ever detected | Connection types are normalised; terse output is parsed with escapes (SSIDs with `:` work) |
+| The NetworkManager dispatcher hook started the hotspot on any event, including early boot before the saved Wi-Fi connected | The hook only stops the hotspot; the service starts it after **90 s** with no uplink (`fallback_delay`) |
+| Once in hotspot mode the Pi never rejoined the saved Wi-Fi (e.g. after a router reboot) | While the hotspot is idle (no clients), saved networks are retried every **5 min** (`retry_interval`, `retry_window`) |
+| The portal binds to 10.42.0.1, which only exists while the hotspot is up, so the service crash-looped every 5 s | The portal waits for the address |
+| `systemctl stop` hung for 90 s | SIGTERM is handled |
+| Flask was never installed on Raspberry Pi OS (dependencies only installed if `nmcli` was missing) | Dependencies are installed when any is missing (`python3-flask`, `python3-qrcode`, `python3-pil`, `iw`) |
+| A log line was written every 15 s forever | Only state changes are logged |
+
+New installer `install-on-pi.sh`: checks NetworkManager, wlan0 and port 80
+(falls back to 8080), asks for hotspot/portal passwords (random by default), installs,
+and **stops and disables the service** if your current connection isn't recognised, so
+an SSH session over Wi-Fi isn't cut off. `uninstall-on-pi.sh` removes everything.
+
+```bash
+git clone https://github.com/tigrrr/FallbackHotspot.git /tmp/fallback-hotspot
+bash /tmp/fallback-hotspot/install-on-pi.sh
+# remove later: sudo bash /opt/fallback-hotspot/uninstall.sh
+```
+
+Installed and running on Raspberry Pi OS (Trixie) on a HiFiBerry; the fallback and
+reconnect logic was tested against a simulated NetworkManager. Details: [PATCHES.md](PATCHES.md).
+
 ## Features
 
 - automatischer Fallback-Hotspot, wenn kein bekannter Uplink vorhanden ist
