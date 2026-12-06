@@ -10,6 +10,7 @@ import os
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -61,9 +62,44 @@ DEFAULTS: dict[str, Any] = {
     "flask_secret": secrets.token_hex(24),
     "country": "CH",
     "ap_band": "bg",
+    # Seconds without any uplink before the hotspot is started (avoids
+    # grabbing wlan0 at boot or during a short router outage).
+    "fallback_delay": "90",
+    # While the hotspot is idle (no clients), retry saved Wi-Fi networks
+    # this often (seconds). 0 disables retries.
+    "retry_interval": "300",
+    # Max seconds to wait for a saved network during one retry.
+    "retry_window": "45",
 }
 
 CONFIG_KEYS = set(DEFAULTS.keys())
+
+# `nmcli -t` prints the full setting names, not the short aliases shown
+# in its human-readable output.
+NM_TYPE_ALIASES = {
+    "802-11-wireless": "wifi",
+    "802-3-ethernet": "ethernet",
+}
+
+
+def split_terse(line: str) -> list[str]:
+    """Split one line of `nmcli -t` output, honouring backslash escapes."""
+    parts: list[str] = []
+    current: list[str] = []
+    escaped = False
+    for char in line:
+        if escaped:
+            current.append(char)
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == ":":
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    parts.append("".join(current))
+    return parts
 
 
 @dataclass
@@ -178,31 +214,42 @@ def has_nmcli() -> bool:
 
 
 def get_active_connections() -> list[dict[str, str]]:
-    result = run_cmd(["nmcli", "-t", "-f", "NAME,DEVICE,TYPE", "connection", "show", "--active"])
+    result = run_cmd(["nmcli", "-t", "-f", "NAME,UUID,DEVICE,TYPE,STATE", "connection", "show", "--active"])
     conns: list[dict[str, str]] = []
     if not result.ok:
         return conns
     for line in result.stdout.splitlines():
-        parts = line.split(":")
-        if len(parts) < 3:
+        parts = split_terse(line)
+        if len(parts) < 5:
             continue
-        name, device, conn_type = parts[0], parts[1], parts[2]
+        name, uuid, device, raw_type, state = parts[:5]
+        conn_type = NM_TYPE_ALIASES.get(raw_type, raw_type)
         mode = ""
         if conn_type == "wifi":
-            mode_res = run_cmd(["nmcli", "-g", "802-11-wireless.mode", "connection", "show", name])
+            mode_res = run_cmd(["nmcli", "-g", "802-11-wireless.mode", "connection", "show", "uuid", uuid])
             mode = mode_res.stdout.strip() if mode_res.ok else ""
-        conns.append({"name": name, "device": device, "type": conn_type, "mode": mode})
+        conns.append({
+            "name": name,
+            "uuid": uuid,
+            "device": device,
+            "type": conn_type,
+            "mode": mode,
+            "state": state,
+        })
     return conns
 
 
-def active_uplink_exists(interface: str, hotspot_connection_name: str) -> bool:
+def active_uplink_exists(interface: str, hotspot_connection_name: str, include_activating: bool = True) -> bool:
+    states = {"activated", "activating"} if include_activating else {"activated"}
     for conn in get_active_connections():
+        if conn["state"] not in states:
+            continue
+        if conn["name"] == hotspot_connection_name or conn["mode"] == "ap":
+            continue
         if conn["type"] in {"ethernet", "gsm", "bridge", "bond", "vlan"}:
             return True
-        if conn["type"] == "wifi" and conn["device"] == interface and conn["mode"] != "ap":
+        if conn["type"] == "wifi" and conn["device"] == interface:
             return True
-        if conn["name"] == hotspot_connection_name and conn["mode"] == "ap":
-            continue
     return False
 
 
@@ -223,7 +270,7 @@ def nmcli_wifi_scan(interface: str) -> list[dict[str, str]]:
     if not result.ok:
         raise RuntimeError(result.stderr or "WLAN scan failed")
     for line in result.stdout.splitlines():
-        parts = line.split(":")
+        parts = split_terse(line)
         if len(parts) < 5:
             continue
         in_use, ssid, signal, security, bars = parts[0], parts[1], parts[2], parts[3], parts[4]
@@ -292,6 +339,93 @@ def stop_hotspot(config: dict[str, str]) -> None:
     log_event("Hotspot stopped")
 
 
+def hotspot_client_count(interface: str) -> int:
+    iw = shutil.which("iw") or "/usr/sbin/iw"
+    result = run_cmd([iw, "dev", interface, "station", "dump"], timeout=10)
+    if not result.ok:
+        return 0
+    return sum(1 for line in result.stdout.splitlines() if line.startswith("Station "))
+
+
+def saved_client_wifi_connections(hotspot_connection_name: str) -> list[dict[str, str]]:
+    """Saved Wi-Fi client profiles (not AP mode) that are allowed to autoconnect."""
+    result = run_cmd(["nmcli", "-t", "-f", "NAME,UUID,TYPE,AUTOCONNECT", "connection", "show"])
+    profiles: list[dict[str, str]] = []
+    if not result.ok:
+        return profiles
+    for line in result.stdout.splitlines():
+        parts = split_terse(line)
+        if len(parts) < 4:
+            continue
+        name, uuid, raw_type, autoconnect = parts[:4]
+        if NM_TYPE_ALIASES.get(raw_type, raw_type) != "wifi" or name == hotspot_connection_name:
+            continue
+        if autoconnect != "yes":
+            continue
+        ssid_res = run_cmd(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid])
+        mode_res = run_cmd(["nmcli", "-g", "802-11-wireless.mode", "connection", "show", "uuid", uuid])
+        if not ssid_res.ok:
+            continue
+        ssid = split_terse(ssid_res.stdout.strip())[0] if ssid_res.stdout.strip() else ""
+        mode = mode_res.stdout.strip() if mode_res.ok else ""
+        if not ssid or mode == "ap":
+            continue
+        profiles.append({"name": name, "uuid": uuid, "ssid": ssid})
+    return profiles
+
+
+def visible_ssids(interface: str) -> set[str]:
+    for _attempt in range(3):
+        result = run_cmd([
+            "nmcli", "-t", "-f", "SSID", "device", "wifi", "list", "ifname", interface, "--rescan", "yes"
+        ], timeout=30)
+        if result.ok:
+            ssids = {split_terse(line)[0] for line in result.stdout.splitlines()}
+            ssids.discard("")
+            if ssids:
+                return ssids
+        time.sleep(3)
+    return set()
+
+
+def wait_for_uplink(config: dict[str, str], seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while True:
+        if active_uplink_exists(config["interface"], config["hotspot_connection_name"], include_activating=False):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(2)
+
+
+def try_known_networks(config: dict[str, str], window: int) -> str:
+    """Briefly drop the hotspot and try to join a saved Wi-Fi network.
+
+    Returns "no_known" (nothing tried, hotspot untouched), "connected",
+    or "failed" (hotspot is down; caller restarts it).
+    """
+    interface = config["interface"]
+    known = saved_client_wifi_connections(config["hotspot_connection_name"])
+    if not known:
+        return "no_known"
+    stop_hotspot(config)
+    # NetworkManager may autoconnect on its own once wlan0 is free.
+    if wait_for_uplink(config, 10):
+        return "connected"
+    ssids = visible_ssids(interface)
+    for profile in known:
+        if profile["ssid"] not in ssids:
+            continue
+        log_event(f"Trying saved Wi-Fi network: {profile['ssid']}")
+        result = run_cmd(
+            ["nmcli", "--wait", str(window), "connection", "up", "uuid", profile["uuid"], "ifname", interface],
+            timeout=window + 15,
+        )
+        if result.ok and wait_for_uplink(config, 5):
+            return "connected"
+    return "failed"
+
+
 def connect_to_wifi(config: dict[str, str], ssid: str, password: str) -> None:
     ensure_root()
     interface = config["interface"]
@@ -334,6 +468,7 @@ def install_dependencies() -> None:
         "python3-flask",
         "python3-qrcode",
         "python3-pil",
+        "iw",
     ], timeout=300)
 
 
@@ -392,7 +527,9 @@ def create_default_system_config() -> None:
 
 def setup_system(target_dir: Path) -> None:
     ensure_root()
-    if not has_nmcli():
+    # The original only installed dependencies when nmcli was missing, so on
+    # Raspberry Pi OS (which ships nmcli) Flask was never installed.
+    if not has_nmcli() or Flask is None or qrcode is None or shutil.which("iw") is None:
         install_dependencies()
     install_assets(target_dir)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -415,18 +552,24 @@ def current_status(config: dict[str, str]) -> dict[str, Any]:
 
 
 def reconcile(config: dict[str, str], manual: bool = False) -> str:
+    """One-shot pass (used by the NetworkManager dispatcher hook).
+
+    Only ever *stops* the hotspot when an uplink appears. Starting it is
+    left to the daemon, which waits `fallback_delay` seconds first; starting
+    it from here fired on early boot events and grabbed wlan0 before the
+    saved Wi-Fi had a chance to connect.
+    """
     uplink = active_uplink_exists(config["interface"], config["hotspot_connection_name"])
     hotspot_active = hotspot_is_active(config["interface"], config["hotspot_connection_name"])
 
     if uplink and hotspot_active:
         stop_hotspot(config)
         return "Known uplink detected, hotspot stopped"
-    if not uplink and not hotspot_active:
-        start_hotspot(config)
-        return "No uplink detected, hotspot started"
     if uplink:
-        return "Known uplink detected, hotspot remains stopped"
-    return "No uplink detected, hotspot remains active"
+        return "Known uplink detected, hotspot not needed"
+    if hotspot_active:
+        return "No uplink detected, hotspot remains active"
+    return "No uplink detected, the service starts the hotspot after the fallback delay"
 
 
 class MonitorDaemon:
@@ -437,17 +580,92 @@ class MonitorDaemon:
     def stop(self, *_args: Any) -> None:
         self._stop.set()
 
+    def is_stopped(self) -> bool:
+        return self._stop.is_set()
+
     def run(self) -> None:
-        interval = max(5, int(self.config["service_check_interval"]))
-        log_event("Monitor daemon started")
+        cfg = self.config
+        interface = cfg["interface"]
+        conn_name = cfg["hotspot_connection_name"]
+        interval = max(5, int(cfg["service_check_interval"]))
+        delay = max(0, int(cfg.get("fallback_delay", DEFAULTS["fallback_delay"])))
+        retry_interval = max(0, int(cfg.get("retry_interval", DEFAULTS["retry_interval"])))
+        window = max(15, int(cfg.get("retry_window", DEFAULTS["retry_window"])))
+
+        no_uplink_since: float | None = None
+        last_attempt = time.monotonic()
+        last_message = ""
+        log_event(f"Monitor daemon started (fallback delay {delay}s, retry interval {retry_interval}s)")
+
         while not self._stop.is_set():
             try:
-                message = reconcile(self.config)
-                log_event(message)
+                now = time.monotonic()
+                uplink = active_uplink_exists(interface, conn_name)
+                hotspot = hotspot_is_active(interface, conn_name)
+
+                if uplink:
+                    no_uplink_since = None
+                    if hotspot:
+                        stop_hotspot(cfg)
+                        message = "Known uplink detected, hotspot stopped"
+                    else:
+                        message = "Known uplink present"
+                elif hotspot:
+                    if retry_interval and now - last_attempt >= retry_interval:
+                        clients = hotspot_client_count(interface)
+                        if clients:
+                            message = "Hotspot in use by a client, postponing Wi-Fi retry"
+                        else:
+                            outcome = try_known_networks(cfg, window)
+                            last_attempt = time.monotonic()
+                            if outcome == "connected":
+                                no_uplink_since = None
+                                message = "Reconnected to a saved Wi-Fi network"
+                            elif outcome == "failed":
+                                start_hotspot(cfg)
+                                message = "No saved Wi-Fi network reachable, hotspot restarted"
+                            else:
+                                message = "No saved Wi-Fi networks to retry, hotspot remains active"
+                    else:
+                        message = "No uplink, hotspot active"
+                else:
+                    if no_uplink_since is None:
+                        no_uplink_since = now
+                    if now - no_uplink_since >= delay:
+                        start_hotspot(cfg)
+                        last_attempt = time.monotonic()
+                        message = f"No uplink for {int(now - no_uplink_since)}s, hotspot started"
+                    else:
+                        message = f"No uplink, waiting up to {delay}s before starting the hotspot"
+
+                # Only log changes, so the SD card isn't written every 15 s.
+                if message != last_message:
+                    log_event(message)
+                    last_message = message
             except Exception as exc:
                 log_event(f"Reconcile error: {exc}")
+                last_message = ""
             self._stop.wait(interval)
         log_event("Monitor daemon stopped")
+
+
+def wait_until_bindable(ip: str, port: int, stop_event: threading.Event) -> bool:
+    """The portal listens on the hotspot IP, which only exists while the
+    hotspot is up. The original called app.run() immediately, which failed
+    and made systemd restart the service every 5 s."""
+    logged = False
+    while not stop_event.is_set():
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind((ip, port))
+            return True
+        except OSError as exc:
+            if not logged:
+                log_event(f"Portal waiting for {ip}:{port} ({exc.strerror})")
+                logged = True
+            stop_event.wait(3)
+    return False
 
 
 def tail_log(limit: int = 50) -> list[str]:
@@ -614,11 +832,32 @@ def main() -> int:
         if args.run_daemon:
             app = build_flask_app(config)
             daemon = MonitorDaemon(config)
-            signal.signal(signal.SIGTERM, daemon.stop)
-            signal.signal(signal.SIGINT, daemon.stop)
+
+            def terminate(*_args: Any) -> None:
+                # Setting a flag alone never stopped app.run(), so
+                # `systemctl stop` hung until systemd's SIGKILL.
+                daemon.stop()
+                raise SystemExit(0)
+
+            signal.signal(signal.SIGTERM, terminate)
+            signal.signal(signal.SIGINT, terminate)
             thread = threading.Thread(target=daemon.run, daemon=True)
             thread.start()
-            app.run(host=config["listen_ip"], port=int(config["portal_port"]), debug=False, use_reloader=False)
+            listen_ip = config["listen_ip"]
+            port = int(config["portal_port"])
+            while not daemon.is_stopped():
+                if not wait_until_bindable(listen_ip, port, daemon._stop):
+                    break
+                try:
+                    log_event(f"Portal listening on http://{listen_ip}:{port}")
+                    app.run(host=listen_ip, port=port, debug=False, use_reloader=False)
+                except (OSError, SystemExit) as exc:
+                    if daemon.is_stopped():
+                        break
+                    # werkzeug calls sys.exit(1) when bind fails (race with
+                    # the hotspot going down); wait and try again.
+                    log_event(f"Portal stopped ({exc!r}), retrying")
+                    time.sleep(5)
             daemon.stop()
             return 0
     except Exception as exc:
